@@ -1,0 +1,358 @@
+---
+title:  "Project 2 — Data Tidying: World Bank Urban Population"
+subtitle: "DATA 607: Data Acquisition and Management | CUNY School of Professional Studies | M.S. in Data Science"
+author: "Sarah Abdelrahman"
+
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  echo:    true
+  warning: false
+---
+
+**Student:** Sarah Abdelrahman  
+**Instructor:** Prof. Darwhin Gomez
+
+## 1. Data source
+
+The data is the World Bank population extract distributed as `world_bank_pop`
+in the **tidyr** R package (originally from the World Bank's World Development
+Indicators). It holds four indicators for 266 country and aggregate codes,
+2000–2017:
+
+| Indicator code | Meaning |
+|---|---|
+| `SP.URB.TOTL` | Urban population (people) |
+| `SP.URB.GROW` | Urban population growth (annual %) |
+| `SP.POP.TOTL` | Total population (people) |
+| `SP.POP.GROW` | Total population growth (annual %) |
+
+To keep the pipeline independent of package versions, the dataset was written
+once, unchanged, to `data/world_bank_pop_wide.csv` and committed to GitHub.
+That CSV is the raw input below. It was created with:
+
+```r
+readr::write_csv(tidyr::world_bank_pop, "data/world_bank_pop_wide.csv", na = "")
+```
+
+**Why this dataset is wide (untidy):** each year is stored as its own column
+(`2000` … `2017`), so *year*, a variable, sits in the column headers. On top of
+that, four different measurements are stacked in one `indicator` column, so one
+observation (a country in a year) is spread across four rows. Country codes and
+regional aggregates (e.g. `WLD` = World) are also mixed in the same column.
+
+**Analysis question.** How fast did countries and world regions urbanize
+between 2000 and 2017, measured as the change in the share of people living in
+urban areas?
+
+## 2. Data structure before tidying
+
+```{r}
+#| label: setup
+library(readr)
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+
+# Raw wide file (path relative to this .qmd, as stored in the GitHub repo)
+raw_data <- read_csv("data/world_bank_pop_wide.csv", show_col_types = FALSE)
+
+dim(raw_data)        # rows x columns
+names(raw_data)      # column names
+```
+
+```{r}
+#| label: raw-sample
+# Representative sample: Egypt's four indicator rows, first few years
+raw_data |>
+  filter(country == "EGY") |>
+  select(country, indicator, `2000`:`2004`, `2017`)
+```
+
+```{r}
+#| label: raw-missing
+# Missing values in the raw file, per indicator
+raw_data |>
+  mutate(n_missing = rowSums(is.na(across(`2000`:`2017`)))) |>
+  filter(n_missing > 0) |>
+  select(country, indicator, n_missing)
+```
+
+The raw file has **`r nrow(raw_data)` rows and `r ncol(raw_data)` columns**.
+Missing values appear only as entire 18-year series (every year missing) for a
+few codes, not as scattered gaps.
+
+## 3. Transformation steps
+
+### 3.1 Reshape from wide to long
+
+The 18 year columns become two columns: `year` and `value`.
+
+```{r}
+#| label: pivot-longer
+long_data <- raw_data |>
+  pivot_longer(
+    cols         = `2000`:`2017`,
+    names_to     = "year",
+    values_to    = "value",
+    names_transform = list(year = as.integer)   # "2000" -> 2000L
+  )
+
+head(long_data)
+```
+
+### 3.2 Normalize variable structure
+
+The `indicator` code packs two pieces of information together:
+`SP.<area>.<measure>`, where *area* is `URB` (urban) or `POP` (total) and
+*measure* is `TOTL` (count) or `GROW` (growth %). I split it with
+`separate_wider_delim()` and then spread the four measures into their own
+columns with `pivot_wider()`. After this step **one row = one country in one
+year**, and each column is one variable.
+
+```{r}
+#| label: normalize
+normalized <- long_data |>
+  separate_wider_delim(
+    indicator,
+    delim = ".",
+    names = c("source", "area", "measure")
+  ) |>
+  select(-source) |>                        # always "SP", carries no information
+  unite("series", area, measure, sep = "_") |>
+  pivot_wider(names_from = series, values_from = value)
+
+head(normalized)
+```
+
+### 3.3 Rename to a consistent convention
+
+All names become lower `snake_case` and describe their unit.
+
+```{r}
+#| label: rename
+renamed <- normalized |>
+  rename(
+    country_code      = country,
+    urban_pop         = URB_TOTL,
+    urban_growth_pct  = URB_GROW,
+    total_pop         = POP_TOTL,
+    total_growth_pct  = POP_GROW
+  ) |>
+  rename_with(tolower)
+
+names(renamed)
+```
+
+### 3.4 Missing and inconsistent values
+
+Decisions, documented:
+
+1. **Aggregates mixed with countries (inconsistent).** The `country_code`
+   column mixes real countries with World Bank aggregates (World, regions,
+   income groups). Counting them together would double-count people. I flag
+   them with an `is_aggregate` column using the World Bank aggregate codes
+   present in the file, so countries and regions can be analyzed separately.
+2. **Missing series.** Rows with no urban or total population cannot produce an
+   urban share, so they are dropped. Because the missing values are entire
+   series (not scattered years), no imputation is appropriate.
+3. **Derived variable.** `urban_share_pct = urban_pop / total_pop × 100`.
+   Values outside 0–100 would signal a data error; I check for them.
+
+```{r}
+#| label: clean
+# World Bank aggregate (non-country) codes present in this file
+aggregate_codes <- c(
+  "AFE", "AFW", "ARB", "CEB", "CSS", "EAP", "EAR", "EAS", "ECA", "ECS",
+  "EMU", "EUU", "FCS", "HIC", "HPC", "IBD", "IBT", "IDA", "IDB", "IDX",
+  "INX", "LAC", "LCN", "LDC", "LIC", "LMC", "LMY", "LTE", "MEA", "MIC",
+  "MNA", "NAC", "OED", "OSS", "PRE", "PSS", "PST", "SAS", "SSA", "SSF",
+  "SST", "TEA", "TEC", "TLA", "TMN", "TSA", "TSS", "UMC", "WLD"
+)
+
+# Rows removed for missing population data (documented, not silent)
+renamed |>
+  filter(is.na(urban_pop) | is.na(total_pop)) |>
+  distinct(country_code)
+
+tidy_data <- renamed |>
+  mutate(is_aggregate = country_code %in% aggregate_codes) |>
+  drop_na(urban_pop, total_pop) |>
+  mutate(urban_share_pct = urban_pop / total_pop * 100) |>
+  arrange(country_code, year)
+
+# Sanity check: shares must lie in 0-100
+stopifnot(all(between(tidy_data$urban_share_pct, 0, 100)))
+
+glimpse(tidy_data)
+```
+
+The tidy table has **`r nrow(tidy_data)` rows** (country-years) and
+**`r ncol(tidy_data)` columns**: `r sum(!tidy_data$is_aggregate) / 18`
+countries/territories and `r sum(tidy_data$is_aggregate) / 18` aggregates,
+each with 18 years.
+
+## 4. Analytical methods
+
+All analysis uses `tidy_data` only.
+
+* **Urban share** per country-year (computed above).
+* **Change in urban share**, 2000 → 2017, in percentage points (pp), found by
+  filtering the two end years and pivoting them side by side.
+* Country rankings are restricted to places with **at least 1 million people in
+  2017**, so tiny territories (where a few thousand people moving changes the
+  share a lot) don't dominate.
+* A regional comparison uses seven World Bank geographic regions.
+No random sampling is used, so no seed is needed.
+
+```{r}
+#| label: change
+share_change <- tidy_data |>
+  filter(year %in% c(2000, 2017)) |>
+  select(country_code, is_aggregate, year, urban_share_pct, total_pop) |>
+  pivot_wider(
+    names_from  = year,
+    values_from = c(urban_share_pct, total_pop)
+  ) |>
+  mutate(change_pp = urban_share_pct_2017 - urban_share_pct_2000)
+```
+
+## 5. Results
+
+### 5.1 Fastest-urbanizing countries
+
+```{r}
+#| label: top10
+top10 <- share_change |>
+  filter(!is_aggregate, total_pop_2017 >= 1e6) |>
+  slice_max(change_pp, n = 10) |>
+  transmute(
+    `Country code`               = country_code,
+    `Urban share 2000 (%)`       = round(urban_share_pct_2000, 1),
+    `Urban share 2017 (%)`       = round(urban_share_pct_2017, 1),
+    `Change (pp)`                = round(change_pp, 1),
+    `Population 2017 (millions)` = round(total_pop_2017 / 1e6, 1)
+  )
+
+knitr::kable(top10, caption = "Top 10 countries by increase in urban share, 2000–2017 (population ≥ 1 million)")
+```
+
+```{r}
+#| label: top10-plot
+#| fig-width: 8
+#| fig-height: 5
+share_change |>
+  filter(!is_aggregate, total_pop_2017 >= 1e6) |>
+  slice_max(change_pp, n = 10) |>
+  ggplot(aes(x = reorder(country_code, change_pp), y = change_pp)) +
+  geom_col(fill = "#2C7FB8") +
+  coord_flip() +
+  labs(
+    title = "Fastest-urbanizing countries, 2000–2017",
+    subtitle = "Countries with at least 1 million people in 2017",
+    x = "Country (ISO3 code)",
+    y = "Change in urban share (percentage points)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### 5.2 Regional trends
+
+```{r}
+#| label: regions
+region_names <- c(
+  EAS = "East Asia & Pacific",
+  ECS = "Europe & Central Asia",
+  LCN = "Latin America & Caribbean",
+  MEA = "Middle East & North Africa",
+  NAC = "North America",
+  SAS = "South Asia",
+  SSF = "Sub-Saharan Africa",
+  WLD = "World"
+)
+
+regions <- tidy_data |>
+  filter(country_code %in% names(region_names)) |>
+  mutate(region = region_names[country_code])
+
+regions |>
+  filter(year %in% c(2000, 2017)) |>
+  select(region, year, urban_share_pct) |>
+  pivot_wider(names_from = year, values_from = urban_share_pct,
+              names_prefix = "share_") |>
+  mutate(change_pp = share_2017 - share_2000) |>
+  arrange(desc(change_pp)) |>
+  mutate(across(where(is.numeric), \(x) round(x, 1))) |>
+  rename(`Region` = region, `Urban share 2000 (%)` = share_2000,
+         `Urban share 2017 (%)` = share_2017, `Change (pp)` = change_pp) |>
+  knitr::kable(caption = "Urban share by World Bank region")
+```
+
+```{r}
+#| label: region-plot
+#| fig-width: 9
+#| fig-height: 5
+ggplot(regions, aes(x = year, y = urban_share_pct, colour = region)) +
+  geom_line(linewidth = 1) +
+  labs(
+    title  = "Share of population living in urban areas, 2000–2017",
+    x      = "Year",
+    y      = "Urban population (% of total)",
+    colour = "Region"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### 5.3 Egypt in context
+
+```{r}
+#| label: egypt
+tidy_data |>
+  filter(country_code %in% c("EGY", "MEA", "WLD"), year %in% c(2000, 2017)) |>
+  select(country_code, year, urban_share_pct, total_pop) |>
+  mutate(urban_share_pct = round(urban_share_pct, 1),
+         total_pop_millions = round(total_pop / 1e6, 1), .keep = "unused") |>
+  rename(`Code` = country_code, `Year` = year,
+         `Urban share (%)` = urban_share_pct,
+         `Population (millions)` = total_pop_millions) |>
+  knitr::kable(caption = "Egypt vs. Middle East & North Africa vs. World")
+```
+
+## 6. Conclusions
+
+```{r}
+#| label: numbers-for-text
+wld <- share_change |> filter(country_code == "WLD")
+top <- top10 |> slice(1)
+egy <- share_change |> filter(country_code == "EGY")
+```
+
+* **The world crossed into a majority-urban era.** The world's urban share rose
+  from **`r round(wld$urban_share_pct_2000, 1)`%** in 2000 to
+  **`r round(wld$urban_share_pct_2017, 1)`%** in 2017, a gain of
+  **`r round(wld$change_pp, 1)` percentage points**.
+* **The fastest change happened in countries that started mostly rural.** The
+  largest increase among countries with 1 million+ people was
+  **`r top[["Country code"]]`** (+`r top[["Change (pp)"]]` pp), followed closely
+  by China (CHN, about +22 pp). All of the top 10 started between roughly 30%
+  and 60% urban, which fits the idea that urbanization is fastest in the
+  middle of the rural-to-urban transition.
+* **Regions differ in level, not only in speed.** North America and Latin
+  America were already 75–80% urban in 2000 and changed little, while East
+  Asia & Pacific shows the steepest regional climb (driven largely by China).
+* **Egypt is an exception.** Its urban share moved from
+  **`r round(egy$urban_share_pct_2000, 1)`%** to
+  **`r round(egy$urban_share_pct_2017, 1)`%**
+  (`r round(egy$change_pp, 1)` pp) — essentially flat, even though its
+  population grew a lot. Urban and rural populations grew at about the same
+  rate. Part of this is definitional: Egypt counts only officially designated
+  urban administrative units as urban, so fast-growing settlements that are
+  still classified as villages stay "rural" in the statistics. This is a good
+  reminder for GIS work that "urban" depends on how boundaries are drawn.
+
+**Limitations.** Each country uses its own national definition of "urban", so
+cross-country comparisons of levels should be read with care. The data ends in
+2017.

@@ -1,0 +1,274 @@
+---
+title:  "Project 2 — Data Tidying: World Telephones by Region"
+subtitle: "DATA 607: Data Acquisition and Management | CUNY School of Professional Studies | M.S. in Data Science"
+author: "Sarah Abdelrahman"
+
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  echo:    true
+  warning: false
+---
+
+**Student:** Sarah Abdelrahman  
+**Instructor:** Prof. Darwhin Gomez
+
+## 1. Data source
+
+The data is `WorldPhones` from base R's **datasets** package. Its original
+source is AT&T (1961), *The World's Telephones*. It gives the number of
+telephones, **in thousands**, in seven world regions for 1951 and 1956–1961.
+
+I wrote the matrix once, unchanged, to `data/world_phones_wide.csv` and
+committed it to GitHub. That CSV is the raw input:
+
+```r
+write.csv(WorldPhones, "data/world_phones_wide.csv")
+```
+
+**Why it is wide.** Each region is its own column, so *region*, a variable,
+sits in the column headers. The year isn't a proper variable either: it is
+stored as an unnamed row label (the first CSV column has an empty header).
+
+**Analysis question.** Which regions had the most telephones, and which grew
+fastest between 1951 and 1961?
+
+## 2. Data structure before tidying
+
+```{r}
+#| label: setup
+library(readr)
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+
+raw_data <- read_csv("data/world_phones_wide.csv",
+                     show_col_types = FALSE,
+                     name_repair = "unique_quiet")
+
+dim(raw_data)
+names(raw_data)   # the first column has no name in the file, so R calls it "...1"
+raw_data          # the whole table is small enough to show
+```
+
+The raw file has **`r nrow(raw_data)` rows and `r ncol(raw_data)` columns**:
+one unnamed year column and seven region columns.
+
+## 3. Transformation steps
+
+### 3.1 Reshape from wide to long
+
+First I give the unnamed column a proper name, `year`. Then
+`pivot_longer()` gathers the seven region columns into `region` and
+`phones_thousands`.
+
+```{r}
+#| label: pivot-longer
+long_data <- raw_data |>
+  rename(year = `...1`) |>
+  pivot_longer(
+    cols      = -year,
+    names_to  = "region",
+    values_to = "phones_thousands"
+  )
+
+head(long_data)
+```
+
+### 3.2 Normalize variable structure
+
+The short region codes are replaced with full names, and `year` is converted
+to an integer.
+
+```{r}
+#| label: normalize
+region_names <- c(
+  "N.Amer"   = "North America",
+  "Europe"   = "Europe",
+  "Asia"     = "Asia",
+  "S.Amer"   = "South America",
+  "Oceania"  = "Oceania",
+  "Africa"   = "Africa",
+  "Mid.Amer" = "Middle America"
+)
+
+normalized <- long_data |>
+  mutate(
+    year   = as.integer(year),
+    region = region_names[region]
+  )
+
+distinct(normalized, region)
+```
+
+### 3.3 Rename to a consistent convention
+
+All names are lower `snake_case`, and the unit is part of the name
+(`phones_thousands`).
+
+```{r}
+#| label: rename
+renamed <- normalized |>
+  rename_with(tolower)
+
+names(renamed)
+```
+
+### 3.4 Missing and inconsistent values
+
+Decisions, documented:
+
+1. **Missing years.** 1952–1955 are not in the source. I don't fill them in,
+   because guessing values would be invented data. I check that these are the
+   only gaps.
+2. **Uneven time steps.** Because of that gap, the step from 1951 to 1956 is
+   five years, not one. When I calculate growth, I divide by the number of
+   years that actually passed, so this step isn't treated as one year.
+3. **Consistency check.** There are no `NA` values and no negative counts. I
+   check this with `stopifnot()`.
+
+```{r}
+#| label: clean
+# Which years between 1951 and 1961 are missing?
+setdiff(1951:1961, unique(renamed$year))
+
+stopifnot(!anyNA(renamed), all(renamed$phones_thousands >= 0))
+
+tidy_data <- renamed |>
+  arrange(region, year) |>
+  group_by(region) |>
+  mutate(
+    years_elapsed  = year - lag(year),
+    # Average yearly growth over the step, as a percentage
+    annual_growth_pct = ((phones_thousands / lag(phones_thousands))^(1 / years_elapsed) - 1) * 100
+  ) |>
+  ungroup() |>
+  group_by(year) |>
+  mutate(world_share_pct = phones_thousands / sum(phones_thousands) * 100) |>
+  ungroup()
+
+glimpse(tidy_data)
+```
+
+The tidy table has **`r nrow(tidy_data)` rows**, one for each region and
+year. The first year of each region has no growth value because there is no
+earlier year to compare with.
+
+## 4. Analytical methods
+
+All analysis uses `tidy_data` only.
+
+* **World share:** each region's telephones as a % of the seven-region total
+  in that year.
+* **Compound annual growth rate (CAGR), 1951–1961:**
+  (phones 1961 / phones 1951)^(1/10) − 1. It gives one average yearly growth
+  rate per region and isn't affected by the missing years.
+* No random sampling is used, so no seed is needed.
+
+## 5. Results
+
+### 5.1 Summary table
+
+```{r}
+#| label: summary-table
+summary_tbl <- tidy_data |>
+  filter(year %in% c(1951, 1961)) |>
+  select(region, year, phones_thousands, world_share_pct) |>
+  pivot_wider(names_from = year,
+              values_from = c(phones_thousands, world_share_pct)) |>
+  mutate(cagr_pct = ((phones_thousands_1961 / phones_thousands_1951)^(1 / 10) - 1) * 100) |>
+  arrange(desc(cagr_pct))
+
+summary_tbl |>
+  mutate(across(starts_with("world_share"), \(x) round(x, 1)),
+         cagr_pct = round(cagr_pct, 1)) |>
+  rename(`Region` = region,
+         `Phones 1951 (thousands)` = phones_thousands_1951,
+         `Phones 1961 (thousands)` = phones_thousands_1961,
+         `World share 1951 (%)` = world_share_pct_1951,
+         `World share 1961 (%)` = world_share_pct_1961,
+         `Average yearly growth 1951–61 (%)` = cagr_pct) |>
+  knitr::kable(caption = "Telephones by region, 1951 vs. 1961")
+```
+
+### 5.2 Growth over time
+
+A log scale is used so that small regions (Africa, Middle America) and large
+ones (North America) fit on one chart. On a log scale, a steeper line means
+faster *percentage* growth.
+
+```{r}
+#| label: growth-plot
+#| fig-width: 9
+#| fig-height: 5
+ggplot(tidy_data, aes(x = year, y = phones_thousands, colour = region)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.5) +
+  scale_y_log10(labels = scales::label_comma()) +
+  scale_x_continuous(breaks = c(1951, 1956:1961)) +
+  labs(
+    title    = "Telephones by world region, 1951–1961",
+    subtitle = "Log scale; 1952–1955 are missing in the source",
+    x        = "Year",
+    y        = "Telephones (thousands, log scale)",
+    colour   = "Region"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### 5.3 Share of the world total
+
+```{r}
+#| label: share-plot
+#| fig-width: 8
+#| fig-height: 5
+tidy_data |>
+  filter(year %in% c(1951, 1961)) |>
+  ggplot(aes(x = reorder(region, world_share_pct),
+             y = world_share_pct,
+             fill = factor(year))) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  scale_fill_manual(values = c("1951" = "#A6CEE3", "1961" = "#2C7FB8")) +
+  labs(
+    title = "Share of the world's telephones, 1951 vs. 1961",
+    x     = "Region",
+    y     = "Share of seven-region total (%)",
+    fill  = "Year"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+## 6. Conclusions
+
+```{r}
+#| label: numbers-for-text
+na   <- summary_tbl |> filter(region == "North America")
+fast <- summary_tbl |> slice_max(cagr_pct, n = 1)
+slow <- summary_tbl |> slice_min(cagr_pct, n = 1)
+asia <- summary_tbl |> filter(region == "Asia")
+```
+
+* **North America dominated, but its lead shrank.** North America had
+  **`r round(na$world_share_pct_1951, 1)`%** of the world's telephones in 1951
+  and **`r round(na$world_share_pct_1961, 1)`%** in 1961.
+* **The smallest region grew fastest.** **`r fast$region`** grew by about
+  **`r round(fast$cagr_pct, 1)`%** a year, going from
+  `r fast$phones_thousands_1951` thousand to `r fast$phones_thousands_1961`
+  thousand phones. Much of this jump falls in the 1951–1956 gap, so the yearly
+  path there isn't known.
+* **Asia grew quickly from a small base.** Asia grew about
+  **`r round(asia$cagr_pct, 1)`%** a year, raising its share from
+  `r round(asia$world_share_pct_1951, 1)`% to
+  `r round(asia$world_share_pct_1961, 1)`%.
+* **Mature markets grew slowest.** The slowest region was
+  **`r slow$region`**, at **`r round(slow$cagr_pct, 1)`%** a year. Regions that
+  started smaller generally grew faster, so the regions were slowly catching
+  up.
+
+**Limitations.** These are counts, not phones per person, so they reflect
+population size as well as access. The regions are broad, and the 1952–1955
+gap hides the path of growth in those years.

@@ -1,0 +1,316 @@
+---
+title:  "Project 2 — Data Tidying: WHO Tuberculosis Cases"
+subtitle: "DATA 607: Data Acquisition and Management | CUNY School of Professional Studies | M.S. in Data Science"
+author: "Sarah Abdelrahman"
+date:   today
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: flatly
+execute:
+  echo:    true
+  warning: false
+---
+
+**Student:** Sarah Abdelrahman  
+**Instructor:** Prof. Darwhin Gomez
+
+## 1. Data source
+
+The data comes from the World Health Organization (WHO) Global Tuberculosis
+Report and is distributed as `who2` in the **tidyr** R package. It has
+reported new tuberculosis (TB) cases by country and year, 1980–2013.
+
+I wrote the dataset once, unchanged, to `data/who_tb_wide.csv` and committed
+it to GitHub. That CSV is the raw input:
+
+```r
+readr::write_csv(tidyr::who2, "data/who_tb_wide.csv", na = "")
+```
+
+**Why it is wide.** Besides `country` and `year`, there are 56 count columns.
+Each column name holds three variables joined by `_`:
+
+| Part | Example | Meaning |
+|---|---|---|
+| diagnosis | `sp` | `sp` = positive pulmonary smear, `sn` = negative pulmonary smear, `ep` = extrapulmonary, `rel` = relapse |
+| sex | `m` | `m` = male, `f` = female |
+| age group | `014` | `014` = 0–14, `1524` = 15–24, … `65` = 65+ |
+
+**Analysis question.** How are reported TB cases distributed by sex and age
+group, and how did reported cases change over time?
+
+## 2. Data structure before tidying
+
+```{r}
+#| label: setup
+library(readr)
+library(tidyr)
+library(dplyr)
+library(ggplot2)
+
+raw_data <- read_csv("data/who_tb_wide.csv", show_col_types = FALSE)
+
+dim(raw_data)
+names(raw_data)
+```
+
+```{r}
+#| label: raw-sample
+# Representative sample: Egypt in 2010, first few count columns
+raw_data |>
+  filter(country == "Egypt", year == 2010) |>
+  select(country, year, sp_m_014:sp_m_65)
+```
+
+```{r}
+#| label: raw-missing
+# Share of count cells that are missing
+count_cells <- raw_data |> select(-country, -year)
+round(mean(is.na(count_cells)) * 100, 1)
+```
+
+The raw file has **`r nrow(raw_data)` rows and `r ncol(raw_data)` columns**.
+About **`r round(mean(is.na(count_cells)) * 100)`%** of the count cells are
+empty.
+
+## 3. Transformation steps
+
+### 3.1 Reshape from wide to long
+
+`pivot_longer()` gathers the 56 count columns. `names_sep = "_"` splits each
+column name into its three variables in the same step.
+
+```{r}
+#| label: pivot-longer
+long_data <- raw_data |>
+  pivot_longer(
+    cols      = -c(country, year),
+    names_to  = c("diagnosis", "sex", "age_group"),
+    names_sep = "_",
+    values_to = "cases"
+  )
+
+head(long_data)
+```
+
+### 3.2 Normalize variable structure
+
+The codes are replaced with readable labels. `age_group` becomes an ordered
+factor so tables and charts sort from youngest to oldest.
+
+```{r}
+#| label: normalize
+age_labels <- c(
+  "014"  = "0-14",  "1524" = "15-24", "2534" = "25-34", "3544" = "35-44",
+  "4554" = "45-54", "5564" = "55-64", "65"   = "65+"
+)
+
+normalized <- long_data |>
+  mutate(
+    diagnosis = recode(diagnosis,
+                       sp  = "smear_positive",
+                       sn  = "smear_negative",
+                       ep  = "extrapulmonary",
+                       rel = "relapse"),
+    sex       = recode(sex, m = "male", f = "female"),
+    age_group = factor(age_labels[age_group],
+                       levels = age_labels, ordered = TRUE),
+    year      = as.integer(year)
+  )
+
+count(normalized, diagnosis, sex)
+```
+
+### 3.3 Rename to a consistent convention
+
+All names are lower `snake_case`. `cases` becomes `new_cases` to make clear
+that these are newly reported cases.
+
+```{r}
+#| label: rename
+renamed <- normalized |>
+  rename(new_cases = cases) |>
+  rename_with(tolower)
+
+names(renamed)
+```
+
+### 3.4 Missing and inconsistent values
+
+Decisions, documented:
+
+1. **Missing counts.** An empty cell means the country did **not report**
+   that breakdown, not that there were zero cases. Filling these with 0 would
+   make early years look artificially low, so I drop them.
+2. **Reporting coverage.** Many countries only started reporting by sex and
+   age in the mid-1990s. I check coverage by year so the trend isn't misread.
+3. **Consistency check.** Case counts can't be negative. I check this with
+   `stopifnot()`.
+
+```{r}
+#| label: clean
+tidy_data <- renamed |>
+  drop_na(new_cases) |>
+  arrange(country, year, diagnosis, sex, age_group)
+
+stopifnot(all(tidy_data$new_cases >= 0))
+
+# Rows dropped as "not reported"
+nrow(renamed) - nrow(tidy_data)
+
+glimpse(tidy_data)
+```
+
+```{r}
+#| label: coverage
+coverage <- tidy_data |>
+  group_by(year) |>
+  summarise(countries_reporting = n_distinct(country))
+
+ggplot(coverage, aes(x = year, y = countries_reporting)) +
+  geom_line(linewidth = 1, colour = "#2C7FB8") +
+  labs(
+    title = "Countries reporting TB cases by sex and age",
+    x     = "Year",
+    y     = "Number of countries reporting"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+The tidy table has **`r nrow(tidy_data)` rows**. Each row is one country,
+year, diagnosis type, sex and age group.
+
+## 4. Analytical methods
+
+All analysis uses `tidy_data` only.
+
+* **Sums** of `new_cases` by sex and age group, and by year.
+* **Shares** (%) of the total, to compare groups of different sizes.
+* Reporting by sex and age only became widespread around the mid-1990s
+  (see the coverage chart). So the sex and age comparison uses **2000–2013**,
+  when coverage is stable.
+* No random sampling is used, so no seed is needed.
+
+## 5. Results
+
+### 5.1 Cases by sex and age group (2000–2013)
+
+```{r}
+#| label: sex-age-table
+sex_age <- tidy_data |>
+  filter(year >= 2000) |>
+  group_by(age_group, sex) |>
+  summarise(new_cases = sum(new_cases), .groups = "drop") |>
+  mutate(share_pct = new_cases / sum(new_cases) * 100)
+
+sex_age |>
+  select(age_group, sex, new_cases) |>
+  pivot_wider(names_from = sex, values_from = new_cases) |>
+  mutate(
+    male_to_female_ratio = round(male / female, 2),
+    across(c(female, male), \(x) round(x / 1e6, 2))
+  ) |>
+  rename(`Age group` = age_group,
+         `Female cases (millions)` = female,
+         `Male cases (millions)` = male,
+         `Male : female ratio` = male_to_female_ratio) |>
+  knitr::kable(caption = "Reported new TB cases by age group and sex, 2000–2013")
+```
+
+```{r}
+#| label: sex-age-plot
+#| fig-width: 8
+#| fig-height: 5
+ggplot(sex_age, aes(x = age_group, y = new_cases / 1e6, fill = sex)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(female = "#F28E2B", male = "#2C7FB8")) +
+  labs(
+    title = "Reported new TB cases by age group and sex, 2000–2013",
+    x     = "Age group (years)",
+    y     = "New cases (millions)",
+    fill  = "Sex"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### 5.2 Cases over time
+
+```{r}
+#| label: time-plot
+#| fig-width: 8
+#| fig-height: 5
+by_year <- tidy_data |>
+  group_by(year, sex) |>
+  summarise(new_cases = sum(new_cases), .groups = "drop")
+
+ggplot(by_year, aes(x = year, y = new_cases / 1e6, colour = sex)) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c(female = "#F28E2B", male = "#2C7FB8")) +
+  labs(
+    title  = "Reported new TB cases by year and sex",
+    x      = "Year",
+    y      = "New cases (millions)",
+    colour = "Sex"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### 5.3 Countries with the most reported cases (2000–2013)
+
+```{r}
+#| label: top-countries
+tidy_data |>
+  filter(year >= 2000) |>
+  group_by(country) |>
+  summarise(new_cases = sum(new_cases)) |>
+  mutate(share_pct = round(new_cases / sum(new_cases) * 100, 1),
+         new_cases = round(new_cases / 1e6, 2)) |>
+  slice_max(new_cases, n = 5) |>
+  rename(`Country` = country, `New cases (millions)` = new_cases,
+         `Share of all reported cases (%)` = share_pct) |>
+  knitr::kable(caption = "Top 5 countries by reported new TB cases, 2000–2013")
+```
+
+## 6. Conclusions
+
+```{r}
+#| label: numbers-for-text
+male_share <- sex_age |>
+  group_by(sex) |>
+  summarise(n = sum(new_cases)) |>
+  mutate(pct = n / sum(n) * 100) |>
+  filter(sex == "male") |>
+  pull(pct)
+
+peak_age <- sex_age |>
+  group_by(age_group) |>
+  summarise(n = sum(new_cases)) |>
+  slice_max(n, n = 1) |>
+  pull(age_group)
+
+ratios <- sex_age |>
+  select(age_group, sex, new_cases) |>
+  pivot_wider(names_from = sex, values_from = new_cases) |>
+  mutate(r = male / female)
+ratio_kids <- ratios |> filter(age_group == "0-14") |> pull(r)
+ratio_max  <- ratios |> slice_max(r, n = 1)
+```
+
+* **Men make up most reported cases.** From 2000 to 2013, men accounted for
+  **`r round(male_share, 1)`%** of reported new TB cases.
+* **TB mostly affects working-age adults.** The age group with the most cases
+  was **`r peak_age`**. Children (0–14) make up a small share, and their cases
+  are also harder to diagnose by smear.
+* **The gap between men and women grows with age.** Among children (0–14),
+  boys and girls are about equal (ratio **`r round(ratio_kids, 2)`**). The gap
+  is largest at ages **`r ratio_max$age_group`**, with
+  **`r round(ratio_max$r, 1)`** male cases for every female case.
+* **The rise over time is partly about reporting.** The jump in the 1990s
+  matches the jump in the number of countries reporting by sex and age, so it
+  shouldn't be read as a real rise in TB alone.
+
+**Limitations.** These are *reported* cases, so they depend on each country's
+health system and reporting quality. Totals are not adjusted for population
+size.
