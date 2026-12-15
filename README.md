@@ -3,6 +3,7 @@
 **DATA 607: Data Acquisition and Management** | CUNY School of Professional Studies | M.S. in Data Science
 
 **Student:** Sarah Abdelrahman
+
 **Instructor:** Prof. Darwhin Gomez
 
 ## Project 2: Data Transformations
